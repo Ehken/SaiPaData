@@ -296,6 +296,16 @@ const monthLabel = ym => `${MONTH_FI[Number(ym.slice(5)) - 1]} ${ym.slice(0, 4)}
 const MONTH_GK_MIN = 3;
 const MONTH_SK_ROWS = 30;
 let MONTH_SEL = null;
+// Position filter: grp = all | F | D, sub = all | C | LW | RW | LD | RD (kept across months)
+let MONTH_POS = { grp: 'all', sub: 'all' };
+const MH_POS = { KH: 'C', VL: 'LW', OL: 'RW', VP: 'LD', OP: 'RD' };
+// A skater's month position: the lineup position he played most games at (ties: the more specific one)
+function monthPos(p) {
+  const e = Object.entries(p.pos || {}).sort((a, b) => b[1] - a[1] || (MH_POS[b[0]] ? 1 : 0) - (MH_POS[a[0]] ? 1 : 0));
+  const rc = e[0]?.[0] || '';
+  const grp = /^(P|VP|OP|\d+\. P)$/.test(rc) ? 'D' : rc ? 'F' : (p.role && posGroup(p.role)) || 'F';
+  return { grp, code: MH_POS[rc] || (grp === 'D' ? 'D' : 'F') };
+}
 
 async function monthStats(games) {
   const sk = new Map(), gk = new Map();
@@ -303,8 +313,10 @@ async function monthStats(games) {
   const worker = async () => {
     while (i < games.length) {
       const r = games[i++];
-      const st = await getJSON(`/games/stats/${SEASON}/${r.id}`).catch(() => null);
+      const [st, gm] = await Promise.all([getJSON(`/games/stats/${SEASON}/${r.id}`).catch(() => null), getJSON(`/games/${SEASON}/${r.id}`).catch(() => null)]);
       if (!st) continue;
+      // Position in this game from the lineup (VL, KH, OL, VP, OP; extra skaters only H/P or "7. P")
+      const roleOf = new Map([...(gm?.homeTeamPlayers || []), ...(gm?.awayTeamPlayers || [])].map(x => [x.id, x.roleCode || '']));
       for (const side of ['home', 'away']) {
         const sideTid = teamNum(side === 'home' ? r.homeTeamId : r.awayTeamId);
         const inNet = new Map();   // goalies of this side in this game: id -> goals against
@@ -316,7 +328,7 @@ async function monthStats(games) {
             const q = x.period || {};
             const t = sk.get(x.playerId) || sk.set(x.playerId, { id: x.playerId, team: tid, games: new Set(), g: 0, a: 0, pm: 0, shots: 0, toi: 0, ixg: 0 }).get(x.playerId);
             t.team = tid; t.g += q.goals || 0; t.a += q.assists || 0; t.pm += q.plusminus || 0; t.shots += q.shots || 0; t.toi += q.timeofice || 0; t.ixg += x.expectedGoalsPlayer || 0;
-            if (q.timeofice) t.games.add(r.id);
+            if (q.timeofice && !t.games.has(r.id)) { t.games.add(r.id); const rc = roleOf.get(x.playerId); if (rc) { t.pos ||= {}; t.pos[rc] = (t.pos[rc] || 0) + 1; } }
           }
           for (const x of p.goaliePeriodStats || []) {
             const q = x.period || {};
@@ -350,19 +362,30 @@ async function renderMonthHot(el) {
   const who = new Map([...(Array.isArray(bs) ? bs : []), ...(Array.isArray(bg) ? bg : [])].map(x => [x.playerId, x]));
   el.innerHTML = `<h2>Kuukauden kuumimmat</h2>
     <div class="setbar" role="tablist" aria-label="Kuukausi">${months.map(m => `<button class="sbtn" data-m="${m}">${monthLabel(m)}</button>`).join('')}</div>
+    <div class="setbar mh-pos" role="group" aria-label="Pelipaikka"></div>
     <div class="mh-body"></div>`;
+  const posBar = el.querySelector('.mh-pos');
+  const drawPos = () => {
+    const P = MONTH_POS, subs = P.grp === 'F' ? ['C', 'LW', 'RW'] : P.grp === 'D' ? ['LD', 'RD'] : [];
+    const T = { C: 'Center\nKeskushyökkääjä', LW: 'Left Wing\nVasen laitahyökkääjä', RW: 'Right Wing\nOikea laitahyökkääjä', LD: 'Left Defense\nVasen puolustaja', RD: 'Right Defense\nOikea puolustaja' };
+    posBar.innerHTML = `<span class="mh-pos-k">Pelipaikka</span>${[['all', 'Kaikki'], ['F', 'Hyökkääjät'], ['D', 'Puolustajat']].map(([k, l]) => `<button class="sbtn${P.grp === k ? ' active' : ''}" data-g="${k}">${l}</button>`).join('')}
+      ${subs.length ? `<span class="mh-sub">${[['all', P.grp === 'F' ? 'Kaikki H' : 'Kaikki P'], ...subs.map(x => [x, x])].map(([k, l]) => `<button class="sbtn sm${P.sub === k ? ' active' : ''}" data-s="${k}"${T[k] ? ` data-tip="${esc(T[k])}"` : ''}>${l}</button>`).join('')}</span>` : ''}`;
+    posBar.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { MONTH_POS = { grp: b.dataset.g, sub: 'all' }; drawPos(); draw(); });
+    posBar.querySelectorAll('[data-s]').forEach(b => b.onclick = () => { MONTH_POS = { ...MONTH_POS, sub: b.dataset.s }; drawPos(); draw(); });
+  };
+  drawPos();
   const draw = async () => {
     const ym = MONTH_SEL, body = el.querySelector('.mh-body');
-    el.querySelectorAll('.sbtn').forEach(b => b.classList.toggle('active', b.dataset.m === ym));
+    el.querySelectorAll('.sbtn[data-m]').forEach(b => b.classList.toggle('active', b.dataset.m === ym));
     const games = ended.filter(g => hkMonth(g.start) === ym);
     body.innerHTML = `<p class="loading">Haetaan ${games.length} ottelun tilastot…</p>`;
     try {
       const S = await monthStats(games);
       if (ym !== MONTH_SEL) return;
       body.innerHTML = monthHtml(S, games, ym, who, teamName);
-      const sk = S.sk.filter(p => p.gp && !p.isGk);
+      const sk = S.sk.filter(p => p.gp && !p.isGk && posOk(p));
       const top = [...sk].sort((a, b) => b.pts - a.pts || b.g - a.g || a.gp - b.gp).slice(0, MONTH_SK_ROWS);
-      const name = { k: 'last', l: 'Pelaaja', f: p => `${plink(p, `${esc(p.first)} ${esc(p.last)}`)} <small class="muted">${esc(p.teamName)}</small>`, s: p => p.last };
+      const name = { k: 'last', l: 'Pelaaja', f: p => `${plink(p, `${esc(p.first)} ${esc(p.last)}`)}${p.mp ? `<span class="pos-chip">${p.mp.code}</span>` : ''} <small class="muted">${esc(p.teamName)}</small>`, s: p => p.last };
       const n0 = (k, l, t, d = 0) => ({ k, l, t, f: p => num(p[k], d), s: p => p[k] ?? -99 });
       sortableTable(body.querySelector('#mhSk'), top, [name,
         n0('gp', 'GP', 'Games Played\nOttelut'), n0('g', 'G', 'Goals\nMaalit'), n0('a', 'A', 'Assists\nSyötöt'),
@@ -385,7 +408,9 @@ async function renderMonthHot(el) {
       ], 'sv', p => p.team === SAIPA_NUM ? 'me' : '');
     } catch (e) { body.innerHTML = `<p class="neg-num">Lataus epäonnistui: ${esc(e.message)}</p>`; }
   };
-  el.querySelectorAll('.sbtn').forEach(b => b.onclick = () => { MONTH_SEL = b.dataset.m; draw(); });
+  el.querySelectorAll('.sbtn[data-m]').forEach(b => b.onclick = () => { MONTH_SEL = b.dataset.m; draw(); });
+  function posOk(p) { const P = MONTH_POS, m = p.mp || {}; return P.grp === 'all' || (m.grp === P.grp && (P.sub === 'all' || m.code === P.sub)); }
+  function posLabel() { const P = MONTH_POS; return P.grp === 'all' ? '' : P.sub !== 'all' ? P.sub : P.grp === 'F' ? 'hyökkääjät' : 'puolustajat'; }
   draw();
 
   function decorate(p) {
@@ -393,13 +418,14 @@ async function renderMonthHot(el) {
     Object.assign(p, { first: w.firstName || '', last: w.lastName || '?', teamName: teamName.get(p.team) || '' });
     p.gp = p.games.size;
     p.isGk = !!w.goalkeeper;
+    p.role = w.role || '';
     return p;
   }
   function monthHtml(S, games, ym, who, teamName) {
-    for (const p of S.sk) { decorate(p); p.pts = p.g + p.a; p.ppg = p.gp ? p.pts / p.gp : 0; p.toiGp = p.gp ? p.toi / p.gp : 0; }
+    for (const p of S.sk) { decorate(p); p.mp = monthPos(p); p.pts = p.g + p.a; p.ppg = p.gp ? p.pts / p.gp : 0; p.toiGp = p.gp ? p.toi / p.gp : 0; }
     for (const p of S.gk) { decorate(p); p.sa = p.saves + p.ga; p.sv = p.sa ? p.saves / p.sa : null; p.gsax = p.xga - p.ga; p.gaa = p.toi ? p.ga / p.toi * 3600 : null; }
-    const sk = S.sk.filter(p => p.gp && !p.isGk), gk = S.gk.filter(p => p.gp >= MONTH_GK_MIN);
-    const nm = p => `${p.first} ${p.last}`;
+    const sk = S.sk.filter(p => p.gp && !p.isGk && posOk(p)), gk = S.gk.filter(p => p.gp >= MONTH_GK_MIN);
+    const nm = p => `${p.first} ${p.last}${p.mp && !p.isGk && MONTH_POS.grp !== 'all' ? ` ${p.mp.code}` : ''}`;
     const tiles = [
       ['🏆', 'Eniten pisteitä', 'P', [...sk].sort((a, b) => b.pts - a.pts || b.g - a.g || a.gp - b.gp), p => p.pts, p => `${p.g}+${p.a} · ${p.gp} ottelua`],
       ['🚨', 'Eniten maaleja', 'G', [...sk].sort((a, b) => b.g - a.g || b.pts - a.pts), p => p.g, p => `${p.gp} ottelua · xG ${num(p.ixg, 1)}`],
@@ -411,16 +437,17 @@ async function renderMonthHot(el) {
     ].filter(t => t[3].length).map(([ic, k, unit, list, val, sub]) => {
       const p = list[0];
       const tip = [`${ic} ${k}, ${monthLabel(ym).toLowerCase()}`, ...list.slice(0, 5).map((x, i) => `${i + 1}. ${nm(x)} (${x.teamName})\t${val(x)} ${unit}`)].join('\n');
-      return tile(ic, k, val(p), unit, { first: p.first, last: `${p.last}${p.teamName ? ` · ${p.teamName}` : ''}` }, sub(p), p.team === SAIPA_NUM ? 'pos' : '', tip);
+      const pc = p.mp && !p.isGk && unit !== 'SV%' && unit !== 'NP' && unit !== 'GSAx' ? ` · ${p.mp.code}` : '';
+      return tile(ic, k, val(p), unit, { first: p.first, last: `${p.last}${pc}${p.teamName ? ` · ${p.teamName}` : ''}` }, sub(p), p.team === SAIPA_NUM ? 'pos' : '', tip);
     });
     const days = [...new Set(games.map(g => g.start.slice(0, 10)))].length;
     return `<p class="muted small">${monthLabel(ym)}: ${games.length} ottelua, ${days} pelipäivää. SaiPan pelaajat korostettu.</p>
       <div class="tiles s-hl" data-n="${tiles.length}">${tiles.join('')}</div>
-      <h3>Kenttäpelaajat <span class="h2-sub">${MONTH_SK_ROWS} eniten pisteitä</span></h3>
+      <h3>Kenttäpelaajat <span class="h2-sub">${MONTH_SK_ROWS} eniten pisteitä${posLabel() ? ` · ${posLabel()}` : ''}</span></h3>
       <div class="tablewrap" id="mhSk"></div>
       <h3>Maalivahdit <span class="h2-sub">vähintään ${MONTH_GK_MIN} ottelua</span></h3>
       <div class="tablewrap" id="mhGk"></div>
-      <p class="muted small">Kalenterikuukauden runkosarjaottelut Suomen aikaa. Voittolaukauskilpailu ei mukana. Tasapisteissä enemmän maaleja ensin.</p>`;
+      <p class="muted small">Kalenterikuukauden runkosarjaottelut Suomen aikaa. Voittolaukauskilpailu ei mukana. Tasapisteissä enemmän maaleja ensin. Pelipaikka = kokoonpanon paikka, jolla pelaaja pelasi kuukauden aikana eniten otteluita.</p>`;
   }
 }
 
